@@ -1,0 +1,286 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>Neural Audio Core</title>
+    <style>
+        body { margin: 0; overflow: hidden; background: #050505; color: white; font-family: monospace; }
+        #ui { position: absolute; bottom: 20px; left: 20px; z-index: 10; display: flex; gap: 10px; }
+        button { background: rgba(255,255,255,0.1); border: 1px solid rgba(255,255,255,0.2); color: white; padding: 10px 20px; cursor: pointer; transition: 0.2s; }
+        button:hover { background: rgba(255,255,255,0.3); }
+        #info { position: absolute; top: 20px; left: 20px; pointer-events: none; opacity: 0.7; }
+        #loading { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); font-size: 20px; }
+    </style>
+</head>
+<body>
+
+    <div id="info">
+        <h1>NEURAL CORE VISUALIZER</h1>
+        <p>Frequency Mapping: Radial Expansion</p>
+    </div>
+
+    <div id="loading">Click anywhere to load Audio Engine...</div>
+
+    <div id="ui" style="display:none;">
+        <button id="btn-play">PLAY</button>
+        <button id="btn-pause">PAUSE</button>
+        <button id="btn-reset">RESET</button>
+    </div>
+
+    <script type="module">
+        import * as THREE from 'https://unpkg.com/three@0.160.0/build/three.module.js';
+        import { EffectComposer } from 'https://unpkg.com/three@0.160.0/examples/jsm/postprocessing/EffectComposer.js';
+        import { RenderPass } from 'https://unpkg.com/three@0.160.0/examples/jsm/postprocessing/RenderPass.js';
+        import { UnrealBloomPass } from 'https://unpkg.com/three@0.160.0/examples/jsm/postprocessing/UnrealBloomPass.js';
+
+        // --- CONFIG ---
+        const AUDIO_FILE = 'birdsong.wav'; // CHANGE THIS TO YOUR FILE
+        const FFT_SIZE = 2048;
+        const MAX_POINTS = 8000;
+        
+        // --- SCENE SETUP ---
+        const scene = new THREE.Scene();
+        scene.fog = new THREE.FogExp2(0x050505, 0.001);
+
+        const camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 1, 3000);
+        camera.position.set(0, 0, 800);
+
+        const renderer = new THREE.WebGLRenderer({ antialias: false });
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        renderer.setPixelRatio(window.devicePixelRatio);
+        document.body.appendChild(renderer.domElement);
+
+        // --- POST PROCESSING (THE GLOW EFFECT) ---
+        const renderScene = new RenderPass(scene, camera);
+        const bloomPass = new UnrealBloomPass(new THREE.Vector2(window.innerWidth, window.innerHeight), 1.5, 0.4, 0.85);
+        bloomPass.threshold = 0.1;
+        bloomPass.strength = 1.2; // GLOW STRENGTH
+        bloomPass.radius = 0.5;
+
+        const composer = new EffectComposer(renderer);
+        composer.addPass(renderScene);
+        composer.addPass(bloomPass);
+
+        // --- AUDIO SETUP ---
+        let audioContext, analyser, source, buffer;
+        let isPlaying = false;
+        let startTime = 0;
+        let pauseTime = 0;
+
+        // --- GEOMETRY ---
+        // We use a BufferGeometry for high performance (thousands of points)
+        const geometry = new THREE.BufferGeometry();
+        const positions = new Float32Array(MAX_POINTS * 3);
+        const colors = new Float32Array(MAX_POINTS * 3);
+        const sizes = new Float32Array(MAX_POINTS);
+        
+        geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+        geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+        geometry.setAttribute('size', new THREE.BufferAttribute(sizes, 1));
+
+        // Shader Material for the dots (Glowing Circles)
+        const material = new THREE.ShaderMaterial({
+            uniforms: {
+                pointTexture: { value: new THREE.TextureLoader().load('https://threejs.org/examples/textures/sprites/spark1.png') }
+            },
+            vertexShader: `
+                attribute float size;
+                varying vec3 vColor;
+                void main() {
+                    vColor = color;
+                    vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
+                    gl_PointSize = size * (300.0 / -mvPosition.z);
+                    gl_Position = projectionMatrix * mvPosition;
+                }
+            `,
+            fragmentShader: `
+                uniform sampler2D pointTexture;
+                varying vec3 vColor;
+                void main() {
+                    gl_FragColor = vec4(vColor, 1.0);
+                    gl_FragColor = gl_FragColor * texture2D(pointTexture, gl_PointCoord);
+                }
+            `,
+            blending: THREE.AdditiveBlending,
+            depthTest: false,
+            transparent: true
+        });
+
+        const particleSystem = new THREE.Points(geometry, material);
+        scene.add(particleSystem);
+
+        // --- LINE SYSTEM (The Web) ---
+        const lineMaterial = new THREE.LineBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.15 });
+        const lineGeometry = new THREE.BufferGeometry();
+        // Pre-allocate line positions (max 2 lines per point)
+        const linePos = new Float32Array(MAX_POINTS * 2 * 3); 
+        lineGeometry.setAttribute('position', new THREE.BufferAttribute(linePos, 3));
+        const lines = new THREE.LineSegments(lineGeometry, lineMaterial);
+        scene.add(lines);
+
+        // --- APP STATE ---
+        let pointsCount = 0;
+        let lineIndex = 0;
+        let lastFrameTime = 0;
+
+        // --- AUDIO LOADING ---
+        async function initAudio() {
+            document.getElementById('loading').innerText = "Loading Audio...";
+            audioContext = new (window.AudioContext || window.webkitAudioContext)();
+            analyser = audioContext.createAnalyser();
+            analyser.fftSize = FFT_SIZE;
+
+            const response = await fetch(AUDIO_FILE);
+            const arrayBuffer = await response.arrayBuffer();
+            buffer = await audioContext.decodeAudioData(arrayBuffer);
+            
+            document.getElementById('loading').style.display = 'none';
+            document.getElementById('ui').style.display = 'flex';
+            
+            setupUI();
+        }
+
+        function playAudio() {
+            if (isPlaying) return;
+            source = audioContext.createBufferSource();
+            source.buffer = buffer;
+            source.connect(analyser);
+            analyser.connect(audioContext.destination);
+            
+            source.start(0, pauseTime);
+            startTime = audioContext.currentTime - pauseTime;
+            isPlaying = true;
+            animate();
+        }
+
+        function pauseAudio() {
+            if (!isPlaying) return;
+            source.stop();
+            pauseTime = audioContext.currentTime - startTime;
+            isPlaying = false;
+        }
+
+        function resetAudio() {
+            if (isPlaying) source.stop();
+            isPlaying = false;
+            pauseTime = 0;
+            // Clear Visuals
+            pointsCount = 0;
+            lineIndex = 0;
+            positions.fill(0);
+            linePos.fill(0);
+            geometry.attributes.position.needsUpdate = true;
+            lineGeometry.attributes.position.needsUpdate = true;
+        }
+
+        // --- ANIMATION LOOP ---
+        const dataArray = new Uint8Array(FFT_SIZE / 2);
+
+        function animate() {
+            if (!isPlaying) return;
+            requestAnimationFrame(animate);
+
+            analyser.getByteFrequencyData(dataArray);
+
+            // Analyze current frame
+            // We want strong peaks
+            let maxVal = 0;
+            let maxIndex = 0;
+
+            // Find top 3 peaks this frame
+            for(let i = 0; i < 3; i++) {
+                // Simple peak finding
+                for (let j = 0; j < dataArray.length; j++) {
+                    if (dataArray[j] > maxVal) {
+                        maxVal = dataArray[j];
+                        maxIndex = j;
+                    }
+                }
+                
+                // If loud enough, spawn a particle
+                if (maxVal > 100 && pointsCount < MAX_POINTS) {
+                    
+                    // FREQUENCY MAPPING (Index -> Angle)
+                    const angle = (maxIndex / (FFT_SIZE/2)) * Math.PI * 8; // Multiple loops
+                    
+                    // TIME MAPPING (Duration -> Radius)
+                    const time = audioContext.currentTime - startTime;
+                    const radius = time * 20; // Expansion Speed
+
+                    const x = Math.cos(angle) * radius;
+                    const y = Math.sin(angle) * radius;
+                    const z = (Math.random() - 0.5) * 50; // Slight depth
+
+                    // SET POSITION
+                    positions[pointsCount * 3] = x;
+                    positions[pointsCount * 3 + 1] = y;
+                    positions[pointsCount * 3 + 2] = z;
+
+                    // SET COLOR (Turbo Style)
+                    const hue = maxIndex / (FFT_SIZE/4); // 0.0 to 1.0
+                    const color = new THREE.Color().setHSL(hue, 1.0, 0.5);
+                    colors[pointsCount * 3] = color.r;
+                    colors[pointsCount * 3 + 1] = color.g;
+                    colors[pointsCount * 3 + 2] = color.b;
+
+                    // SET SIZE (Volume)
+                    sizes[pointsCount] = (maxVal / 255) * 15;
+
+                    // CREATE LINE TO PREVIOUS POINT (The Neural Web)
+                    if (pointsCount > 0 && lineIndex < MAX_POINTS * 2 * 3) {
+                        const prevIdx = pointsCount - 1;
+                        // Distance check
+                        const dx = x - positions[prevIdx * 3];
+                        const dy = y - positions[prevIdx * 3 + 1];
+                        if (Math.sqrt(dx*dx + dy*dy) < 100) {
+                            linePos[lineIndex++] = positions[prevIdx * 3];
+                            linePos[lineIndex++] = positions[prevIdx * 3 + 1];
+                            linePos[lineIndex++] = positions[prevIdx * 3 + 2];
+                            
+                            linePos[lineIndex++] = x;
+                            linePos[lineIndex++] = y;
+                            linePos[lineIndex++] = z;
+                            
+                            lineGeometry.attributes.position.needsUpdate = true;
+                        }
+                    }
+
+                    pointsCount++;
+                    
+                    // Zero out processed value to find next peak
+                    dataArray[maxIndex] = 0;
+                    maxVal = 0;
+                }
+            }
+
+            geometry.attributes.position.needsUpdate = true;
+            geometry.attributes.color.needsUpdate = true;
+            geometry.attributes.size.needsUpdate = true;
+            geometry.setDrawRange(0, pointsCount);
+            lineGeometry.setDrawRange(0, lineIndex / 3);
+
+            // AUTO ROTATE CAMERA SLIGHTLY
+            camera.rotation.z += 0.001;
+
+            composer.render();
+        }
+
+        // --- UI HANDLERS ---
+        function setupUI() {
+            document.getElementById('btn-play').onclick = playAudio;
+            document.getElementById('btn-pause').onclick = pauseAudio;
+            document.getElementById('btn-reset').onclick = resetAudio;
+        }
+
+        // START
+        document.body.addEventListener('click', initAudio, { once: true });
+        window.addEventListener('resize', () => {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            composer.setSize(window.innerWidth, window.innerHeight);
+        });
+
+    </script>
+</body>
+</html>
